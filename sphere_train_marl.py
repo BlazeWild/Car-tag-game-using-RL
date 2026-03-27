@@ -2,12 +2,10 @@ import os
 import gymnasium as gym
 import sphere_marl_test
 from stable_baselines3 import PPO
-from sphere_marl_test.sphere_marl import SphereMarlEnv
 
-# sphere_marl_test/__init__.py registers 'SphereMarlEnv-v0'
 ENV_ID = 'SphereMarlEnv-v0'
-MODEL_DIR = "models"
-LOG_DIR = "logs"
+MODEL_DIR = "sphere_marl_test/models"
+LOG_DIR = "sphere_marl_test/logs"
 
 os.makedirs(MODEL_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -15,46 +13,68 @@ os.makedirs(LOG_DIR, exist_ok=True)
 def load_or_create(model_name, env):
     path = f"{MODEL_DIR}/{model_name}.zip"
     if os.path.exists(path):
-        print(f"Loading existing brain: {model_name}")
-        return PPO.load(path, env=env)
-    print(f"Creating new brain: {model_name}")
-    return PPO("MlpPolicy", env, verbose=0, tensorboard_log=LOG_DIR)
+        print(f"  Loading existing brain: {model_name}")
+        return PPO.load(path, env=env, tensorboard_log=LOG_DIR)
+    print(f"  Creating new brain: {model_name}")
+    return PPO(
+        "MlpPolicy",
+        env,
+        verbose=0,
+        tensorboard_log=LOG_DIR,
+        learning_rate=3e-4,
+        n_steps=4096,
+        batch_size=256,
+        n_epochs=10,
+        gamma=0.995,
+        clip_range=0.2,
+        ent_coef=0.01,
+        policy_kwargs=dict(net_arch=[256, 256]),
+    )
 
 def train_marl():
-    # Use headless for training! Change to "human" only to watch.
-    # env = gym.make(ENV_ID, render_mode=None) 
-    env = gym.make(ENV_ID, render_mode="human")
-    # Load Both Brains
+    # Headless for speed (~600 it/s). Change to "human" to watch it train slowly.
+    env = gym.make(ENV_ID, render_mode=None)
+
     model_ram = load_or_create("ram_master", env)
     model_hari = load_or_create("hari_master", env)
 
-    # The Arms Race Loop
-    rounds = 10 
-    steps_per_round = 40_000 # Train each for 20k steps before swapping
+    curriculum = [
+        (3, 100_000),   # Phase 1: basics
+        (7, 150_000),   # Phase 2: refine
+        (10, 200_000),  # Phase 3: polish
+    ]
 
-    for i in range(1, rounds + 1):
-        print(f"\n=== MARL ROUND {i}/{rounds} ===")
-        
-        # --- PHASE 1: TRAIN RAM ---
-        print(">> Training RAM (Chaser) against frozen Hari...")
-        env.unwrapped.learning_agent = "ram"
-        env.unwrapped.opponent_model = model_hari # Hari fights back using his current brain!
-        
-        model_ram.set_env(env)
-        model_ram.learn(total_timesteps=steps_per_round, reset_num_timesteps=False, tb_log_name="Ram_Chaser", progress_bar=True)
-        model_ram.save(f"{MODEL_DIR}/ram_master")
+    total_rounds = 10
+    current_round = 1
 
-        # --- PHASE 2: TRAIN HARI ---
-        print(">> Training HARI (Runner) against frozen Ram...")
-        env.unwrapped.learning_agent = "hari"
-        env.unwrapped.opponent_model = model_ram # Ram hunts using his newly updated brain!
-        
-        model_hari.set_env(env)
-        model_hari.learn(total_timesteps=steps_per_round, reset_num_timesteps=False, tb_log_name="Hari_Runner", progress_bar=True)
-        model_hari.save(f"{MODEL_DIR}/hari_master")
+    for phase_end, steps in curriculum:
+        while current_round <= phase_end:
+            phase_num = 1 if phase_end == 3 else (2 if phase_end == 7 else 3)
+            print(f"\n{'='*60}")
+            print(f"  MARL ROUND {current_round}/{total_rounds} | Phase {phase_num} | {steps:,} steps/agent")
+            print(f"{'='*60}")
+
+            print(f"\n>> Training RAM (Chaser) against frozen Hari...")
+            env.unwrapped.learning_agent = "ram"
+            env.unwrapped.opponent_model = model_hari
+
+            model_ram.set_env(env)
+            model_ram.learn(total_timesteps=steps, reset_num_timesteps=False, tb_log_name="Ram_Chaser", progress_bar=True)
+            model_ram.save(f"{MODEL_DIR}/ram_master")
+            print(f"  Ram brain saved. Wins -> Ram: {env.unwrapped.ram_wins}, Hari: {env.unwrapped.hari_wins}")
+
+            print(f"\n>> Training HARI (Runner) against frozen Ram...")
+            env.unwrapped.learning_agent = "hari"
+            env.unwrapped.opponent_model = model_ram
+
+            model_hari.set_env(env)
+            model_hari.learn(total_timesteps=steps, reset_num_timesteps=False, tb_log_name="Hari_Runner", progress_bar=True)
+            model_hari.save(f"{MODEL_DIR}/hari_master")
+            print(f"  Hari brain saved. Wins -> Ram: {env.unwrapped.ram_wins}, Hari: {env.unwrapped.hari_wins}")
+
+            current_round += 1
 
     env.close()
-    print("MARL Training Complete!")
 
 if __name__ == "__main__":
     train_marl()
